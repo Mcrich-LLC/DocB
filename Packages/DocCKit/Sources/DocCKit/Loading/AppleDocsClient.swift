@@ -31,6 +31,28 @@ public struct AppleDocsClient: Sendable {
             .appendingPathExtension("json")
             .appending(queryItems: [.init(name: "language", value: preferredLanguage.rawValue)])
     }
+
+    /// Builds the navigation index endpoint for an Apple documentation topic's module.
+    /// - Parameters:
+    ///   - identifier: A DocC identifier or Apple documentation URL.
+    /// - Returns: The module's index URL, or `nil` if the identifier has no Apple documentation module.
+    public static func indexURL(for identifier: String) -> URL? {
+        guard let url = URL(string: identifier),
+              url.scheme == "doc" || url.host == basePath.host || (url.scheme == nil && url.host == nil)
+        else {
+            return nil
+        }
+
+        let path = url.pathComponents
+        guard path.count >= 3,
+              path[0] == "/",
+              path[1].lowercased() == "documentation"
+        else {
+            return nil
+        }
+
+        return basePath.appending(path: "index").appending(component: path[2].lowercased())
+    }
     
     /// Loads the Apple Developer Documentation homepage payload.
     public func fetchHomepage() async throws -> HomepageParser {
@@ -109,25 +131,11 @@ public struct AppleDocsClient: Sendable {
     }
 
     private static func indexURLs(for technologies: AppleTechnologies) -> [URL] {
-        let modules = (technologies.groups ?? [])
+        let urls = (technologies.groups ?? [])
             .flatMap(\.technologies)
             .filter(\.destination.isActive)
-            .compactMap { technology -> String? in
-                guard let url = URL(string: technology.destination.identifier) else {
-                    return nil
-                }
-
-                return url.pathComponents.dropFirst(2).first?.lowercased()
-            }
-
-        return Set(modules)
-            .sorted()
-            .map { module in
-                Self.basePath
-                    .appending(path: "index")
-                    .appending(path: module)
-                    .appendingPathExtension("json")
-            }
+            .compactMap { indexURL(for: $0.destination.identifier) }
+        return Set(urls).sorted { $0.absoluteString < $1.absoluteString }
     }
 
     private static func fetchIndexIfAvailable(from url: URL) async -> DocCIndex? {

@@ -226,6 +226,17 @@ import Foundation
     #expect(url?.absoluteString == "https://developer.apple.com/tutorials/data/documentation/swift/string.json?language=objc")
 }
 
+@Test func appleClientBuildsExtensionlessModuleIndexURLs() {
+    let groupIndex = AppleDocsClient.indexURL(
+        for: "doc://com.apple.AppIntents/documentation/AppIntents/Siri-AI-Developer-Preview"
+    )
+    let linkedFrameworkIndex = AppleDocsClient.indexURL(for: "/documentation/appintentstesting")
+
+    #expect(groupIndex?.absoluteString == "https://developer.apple.com/tutorials/data/index/appintents")
+    #expect(linkedFrameworkIndex?.absoluteString == "https://developer.apple.com/tutorials/data/index/appintentstesting")
+    #expect(AppleDocsClient.indexURL(for: "/documentation") == nil)
+}
+
 @Test func bridgeBuildsURLsForAppleAndCustomSources() {
     let source = DocCSource(
         url: URL(string: "https://example.com/docs")!,

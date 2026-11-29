@@ -23,8 +23,8 @@ private final class TechnologyRootManager {
     var activeFilters: Set<TagFilters> = []
     /// Cached deep-filter visibility keyed by reference identifier.
     var shownReferences: [String : Bool] = [:]
-    /// Current Apple index load, shared by filter refreshes that need the index.
-    private var appleIndexTask: Task<DocCIndex?, Never>?
+    /// Shared loads for Apple module indexes used by the root and its disclosure groups.
+    @ObservationIgnored private var appleIndexTasks: [URL: Task<DocCIndex?, Never>] = [:]
     
     /// Returns a copy of a reference associated with the currently displayed DocC site.
     ///
@@ -49,54 +49,64 @@ private final class TechnologyRootManager {
         return shownReference
     }
     
-    /// Starts loading the Apple framework index if needed.
+    /// Computes visibility for curated references using the index for each reference's module.
+    /// - Parameters:
+    ///   - references: Curated references to evaluate.
+    ///   - filters: Active tag filters.
+    ///   - fallback: Published Apple index used when a module index is unavailable.
+    /// - Returns: Visibility keyed by reference identifier.
     @MainActor
-    func loadAppleIndexIfNeeded() -> Task<DocCIndex?, Never>? {
-        guard frameworkSection.docCSite == nil || frameworkSection.legalNotices != nil else {
-            return nil
-        }
-        
-        if let index = frameworkSection.index {
-            return Task { index }
-        }
-        
-        if let appleIndexTask {
-            return appleIndexTask
-        }
-        
-        let percentEncodedTitle = frameworkSection.title.lowercased().addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? frameworkSection.title
-        
-        let url = AppleDocsClient.basePath.appending(path: "index/\(percentEncodedTitle).json")
-        let task = Task<DocCIndex?, Never> { [weak self] in
-            do {
-                let (data, _) = try await URLSession.shared.data(from: url)
-                let index = try JSONDecoder().decode(DocCIndex.self, from: data)
-                await MainActor.run {
-                    self?.frameworkSection.setIndex(index)
-                }
-                return index
-            } catch {
-                print(error)
-                return nil
+    func filterVisibility(
+        for references: [Reference],
+        filters: Set<TagFilters>,
+        fallback: DocCIndex?
+    ) async -> [String: Bool] {
+        let usesAppleIndexes = frameworkSection.docCSite == nil || frameworkSection.legalNotices != nil
+        let fallbackIndex = frameworkSection.index ?? (usesAppleIndexes ? fallback : nil)
+        var visibility: [String: Bool] = [:]
+        var referencesByIndexURL: [URL: [Reference]] = [:]
+
+        for reference in references {
+            if referenceMatchesFilters(reference, filters: filters) {
+                visibility[reference.identifier] = true
+            } else if usesAppleIndexes,
+                      let indexURL = reference.url.flatMap(AppleDocsClient.indexURL(for:)) ??
+                        AppleDocsClient.indexURL(for: reference.identifier) {
+                referencesByIndexURL[indexURL, default: []].append(reference)
+            } else {
+                visibility[reference.identifier] = referenceMatchesFilters(reference, filters: filters, index: fallbackIndex)
             }
         }
-        
-        appleIndexTask = task
-        return task
+
+        let indexLoads = referencesByIndexURL.map { (url, references) in
+            (loadAppleIndex(from: url), references)
+        }
+        for (task, references) in indexLoads {
+            let index = await task.value ?? fallbackIndex
+            guard !Task.isCancelled else { return [:] }
+            for reference in references {
+                visibility[reference.identifier] = referenceMatchesFilters(reference, filters: filters, index: index)
+            }
+        }
+        return visibility
     }
-    
-    /// Returns an index for filtering, waiting for the Apple index load when necessary.
+
+    /// Shares in-flight module loads and keeps successful indexes for later filter updates.
     @MainActor
-    func indexForFiltering(fallback: DocCIndex?) async -> DocCIndex? {
-        if let index = frameworkSection.index {
+    private func loadAppleIndex(from url: URL) -> Task<DocCIndex?, Never> {
+        if let task = appleIndexTasks[url] {
+            return task
+        }
+
+        let task = Task<DocCIndex?, Never> { [weak self] in
+            let index = try? await DocCClient.fetchIndex(from: url)
+            if index == nil {
+                self?.appleIndexTasks[url] = nil
+            }
             return index
         }
-        
-        if let fallback {
-            return fallback
-        }
-        
-        return await loadAppleIndexIfNeeded()?.value
+        appleIndexTasks[url] = task
+        return task
     }
 }
 
@@ -200,12 +210,6 @@ struct TechnologyRootView: View {
         .navigationBarTitleDisplayMode(.large)
 #endif
         .onAppear {
-            Task {
-                _ = await manager.loadAppleIndexIfNeeded()?.value
-                guard !Task.isCancelled, !manager.activeFilters.isEmpty else { return }
-                scheduleShownReferencesRefresh(loadFrameworkFirst: false)
-            }
-            
             scheduleShownReferencesRefresh(loadFrameworkFirst: true)
         }
         .onChange(of: navigationViewModel.technology) { _, newValue in
@@ -289,13 +293,12 @@ struct TechnologyRootView: View {
             }
         }
         let filters = manager.activeFilters
-        let index = await manager.indexForFiltering(fallback: publishedFilterIndex)
-        
+        guard !Task.isCancelled else { return }
         isLoading = true
-        let visibilityByIdentifier = visibilityByReferenceIdentifier(
+        let visibilityByIdentifier = await manager.filterVisibility(
             for: references,
             filters: filters,
-            index: index
+            fallback: publishedFilterIndex
         )
         
         guard !Task.isCancelled,
@@ -798,13 +801,12 @@ private struct FrameworkDisclosureGroup: View {
             }
         }
         let filters = tagFilters
-        let index = await manager.indexForFiltering(fallback: publishedFilterIndex)
-        
+        guard !Task.isCancelled else { return }
         isLoading = true
-        let visibilityByIdentifier = visibilityByReferenceIdentifier(
+        let visibilityByIdentifier = await manager.filterVisibility(
             for: references,
             filters: filters,
-            index: index
+            fallback: publishedFilterIndex
         )
         
         guard !Task.isCancelled,
@@ -873,49 +875,21 @@ private func indexNodeMatchesFilters(_ node: DocCIndex.InterfaceLanguage, filter
     } == true
 }
 
-/// Finds the index node matching a reference.
-///
-/// - Parameters:
-///   - reference: Reference whose path should be located in the index.
-///   - index: Index to search.
-/// - Returns: Matching index node, if one exists.
-private func indexNode(for reference: Reference, in index: DocCIndex) -> DocCIndex.InterfaceLanguage? {
-    let paths = [
-        reference.url,
-        reference.identifier
-    ].compactMap(normalizedDocumentationPath)
-    
-    guard !paths.isEmpty else {
-        return nil
+/// Checks every occurrence of a path because DocC can curate a page in multiple places.
+private func indexedReferenceMatchesFilters(
+    in node: DocCIndex.InterfaceLanguage,
+    paths: Set<String>,
+    filters: Set<TagFilters>
+) -> Bool {
+    if let path = normalizedDocumentationPath(node.path),
+       paths.contains(path),
+       indexNodeMatchesFilters(node, filters: filters) {
+        return true
     }
-    
-    for node in index.interfaceLanguages.values.flatMap({ $0 }) {
-        if let match = indexNode(in: node, matchingAny: paths) {
-            return match
-        }
-    }
-    
-    return nil
-}
 
-/// Recursively finds an index node whose path matches any normalized reference path.
-///
-/// - Parameters:
-///   - node: Index node to search.
-///   - paths: Normalized paths to match.
-/// - Returns: Matching index node, if one exists.
-private func indexNode(in node: DocCIndex.InterfaceLanguage, matchingAny paths: [String]) -> DocCIndex.InterfaceLanguage? {
-    if let path = normalizedDocumentationPath(node.path), paths.contains(path) {
-        return node
-    }
-    
-    for child in node.children ?? [] {
-        if let match = indexNode(in: child, matchingAny: paths) {
-            return match
-        }
-    }
-    
-    return nil
+    return node.children?.contains { child in
+        indexedReferenceMatchesFilters(in: child, paths: paths, filters: filters)
+    } == true
 }
 
 /// Normalizes a DocC URL, identifier, or path for index matching.
@@ -951,26 +925,11 @@ private func referenceMatchesFilters(_ reference: Reference, filters: Set<TagFil
         return true
     }
     
-    if let index, let node = indexNode(for: reference, in: index) {
-        return indexNodeMatchesFilters(node, filters: filters)
-    }
-    
-    return false
-}
+    guard let index else { return false }
+    let paths = Set([reference.url, reference.identifier].compactMap(normalizedDocumentationPath))
+    guard !paths.isEmpty else { return false }
 
-/// Computes filter visibility for each reference using local metadata and the framework index.
-///
-/// - Parameters:
-///   - references: References to evaluate.
-///   - filters: Active tag filters.
-///   - index: Framework index used to inspect descendants.
-/// - Returns: Visibility keyed by reference identifier.
-private func visibilityByReferenceIdentifier(
-    for references: [Reference],
-    filters: Set<TagFilters>,
-    index: DocCIndex?
-) -> [String : Bool] {
-    references.reduce(into: [:]) { result, reference in
-        result[reference.identifier] = referenceMatchesFilters(reference, filters: filters, index: index)
+    return index.interfaceLanguages.values.contains { nodes in
+        nodes.contains { indexedReferenceMatchesFilters(in: $0, paths: paths, filters: filters) }
     }
 }

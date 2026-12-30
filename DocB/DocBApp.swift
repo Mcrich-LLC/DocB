@@ -19,6 +19,8 @@ import AppKit
 /// Application entry point that configures model containers, scenes, and global environments.
 @main
 struct DocBApp: App {
+    /// Prevents additional windows from repeating the age request.
+    @State private var startedAgeCheck = false
 #if canImport(UIKit) && !os(watchOS)
     @UIApplicationDelegateAdaptor(DocBAppDelegate.self) private var appDelegate
 #endif
@@ -78,12 +80,14 @@ struct DocBApp: App {
                     showOpenQuicklyPalette()
                 }
             )
+            .checkDeclaredAge(started: $startedAgeCheck)
             #elseif os(iOS)
             MainView(
                 url: url.wrappedValue,
                 showAddSource: $showAddSource,
                 isSearchPalettePresented: $isSearchPalettePresented
             )
+            .checkDeclaredAge(started: $startedAgeCheck)
             #else
             MainView(
                 url: url.wrappedValue,
